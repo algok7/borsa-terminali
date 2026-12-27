@@ -183,6 +183,105 @@ def tablo(df, **kw):
     }, **kw)
 
 
+def rejim_kutusu(rejim: dict | None):
+    if not rejim:
+        return
+    mesaj = f"**Piyasa Rejimi:** {rejim['etiket']} — {rejim['ozet']}  \n{rejim['uyari']}"
+    if rejim["kod"] == "guclu":
+        st.success(mesaj)
+    elif rejim["kod"] == "defansif":
+        st.error(mesaj)
+    else:
+        st.warning(mesaj)
+
+
+def genislik_cubugu(rejim: dict | None):
+    """Tek satırlık yatay BIST 30 genişlik çubuğu (Yükselen / Yatay / Düşen + Güçlü Teknik vurgusu)."""
+    if not rejim or not rejim.get("toplam"):
+        return None
+    top = rejim["toplam"]
+    y, yat, d, g = rejim["yukselen"], rejim["yatay"], rejim["dusen"], rejim["guclu"]
+    fig = go.Figure()
+    if y:
+        fig.add_trace(go.Bar(
+            y=["BIST 30"], x=[y], name=f"Yükselen ({y})", orientation="h",
+            marker_color="#16a34a", text=[f"▲ {y} Yükselen"], textposition="inside",
+            insidetextanchor="middle", hovertemplate=f"Yükselen: {y}/{top} (%{y/top*100:.0f})<extra></extra>",
+        ))
+    if yat:
+        fig.add_trace(go.Bar(
+            y=["BIST 30"], x=[yat], name=f"Yatay ({yat})", orientation="h",
+            marker_color="#64748b", text=[f"{yat}"], textposition="inside",
+            insidetextanchor="middle", hovertemplate=f"Yatay: {yat}/{top}<extra></extra>",
+        ))
+    if d:
+        fig.add_trace(go.Bar(
+            y=["BIST 30"], x=[d], name=f"Düşen ({d})", orientation="h",
+            marker_color="#dc2626", text=[f"▼ {d} Düşen"], textposition="inside",
+            insidetextanchor="middle", hovertemplate=f"Düşen: {d}/{top} (%{d/top*100:.0f})<extra></extra>",
+        ))
+    # Güçlü teknik hisse vurgusu (işaretçi + etiket)
+    fig.add_trace(go.Scatter(
+        x=[g], y=["BIST 30"], mode="markers+text", name=f"Güçlü Teknik ({g}/{top})",
+        marker=dict(symbol="diamond", size=12, color="#22d3ee", line=dict(color="#0f172a", width=1.5)),
+        text=[f"★ Güçlü: {g}/{top}"], textposition="top center",
+        textfont=dict(color="#22d3ee", size=11),
+        hovertemplate=f"Teknik güçlü (≥5/6): {g}/{top} (%{g/top*100:.0f})<extra></extra>",
+    ))
+    fig.update_layout(
+        barmode="stack", height=96, template="plotly_dark",
+        margin=dict(l=4, r=4, t=26, b=4),
+        xaxis=dict(range=[0, top], showticklabels=False, showgrid=False, zeroline=False),
+        yaxis=dict(showticklabels=False, showgrid=False),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0, font=dict(size=11)),
+        showlegend=True,
+    )
+    return fig
+
+
+def rr_cetveli(poz: dict, ond: int, birim: str):
+    """Yatay Stop — Giriş — Hedef cetveli (Risk kırmızı, Ödül yeşil)."""
+    giris, stop, hedef = poz.get("giris", 0), poz.get("stop", 0), poz.get("hedef", 0)
+    if not (stop > 0 and giris > stop and hedef > giris):
+        return None
+    risk_m = giris - stop
+    odul_m = hedef - giris
+    risk_p = risk_m / giris * 100
+    odul_p = odul_m / giris * 100
+    pad = (hedef - stop) * 0.08
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        y=["Plan"], x=[risk_m], base=[stop], orientation="h", name="Risk bölgesi",
+        marker_color="rgba(239, 68, 68, 0.72)", width=0.42,
+        text=[f"-Risk (%{tr(risk_p, 1)})"], textposition="inside", insidetextanchor="middle",
+        hovertemplate=f"Stop: {tr(stop, ond)} {birim} → Giriş: {tr(giris, ond)} {birim}<extra></extra>",
+    ))
+    fig.add_trace(go.Bar(
+        y=["Plan"], x=[odul_m], base=[giris], orientation="h", name="Ödül bölgesi",
+        marker_color="rgba(34, 197, 94, 0.72)", width=0.42,
+        text=[f"+Ödül (%{tr(odul_p, 1)})"], textposition="inside", insidetextanchor="middle",
+        hovertemplate=f"Giriş: {tr(giris, ond)} {birim} → Hedef: {tr(hedef, ond)} {birim}<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=[stop, giris, hedef], y=["Plan", "Plan", "Plan"], mode="markers+text", showlegend=False,
+        marker=dict(size=10, color=["#ef4444", "#f8fafc", "#22c55e"], line=dict(color="#0f172a", width=1.5)),
+        text=[f"Stop {tr(stop, ond)}", f"Giriş {tr(giris, ond)}", f"Hedef {tr(hedef, ond)}"],
+        textposition="top center", textfont=dict(size=11),
+        hoverinfo="skip",
+    ))
+    sinir_txt = f" · Sınır: {poz['sinirlayan']}" if poz.get("sinirlayan") else ""
+    fig.update_layout(
+        barmode="overlay", height=125, template="plotly_dark",
+        title=dict(text=f"Stop — Giriş — Hedef Cetveli · Net R:R 1:{tr(poz['net_rr'], 2)}{sinir_txt}",
+                   font=dict(size=12), x=0, y=0.96),
+        margin=dict(l=8, r=8, t=34, b=24),
+        xaxis=dict(range=[stop - pad, hedef + pad], showgrid=False, title=None),
+        yaxis=dict(showticklabels=False, showgrid=False),
+        showlegend=False,
+    )
+    return fig
+
+
 sek = st.tabs(["🏠 Özet", "📈 Grafik", "🚀 Tarayıcı", "⚖️ Karşılaştır", "💎 Temel", "🏦 AKD", "📰 Haber", "🔔 Alarm"])
 
 # ================================================================ ÖZET
@@ -190,10 +289,15 @@ with sek[0]:
     with st.spinner("Piyasa verileri alınıyor…"):
         piyasa = piyasa_verisi()
         b30 = bist_tarama(tuple(BIST30))
+    rejim = core.piyasa_rejimi(b30 if len(b30) else None, piyasa)
     dolu = [r for r in piyasa if r]
     if not dolu:
         st.error("Piyasa verisi alınamadı (Yahoo Finance yanıt vermedi). Birkaç dakika sonra sayfayı yenileyin.")
     else:
+        rejim_kutusu(rejim)
+        g_fig = genislik_cubugu(rejim)
+        if g_fig is not None:
+            st.plotly_chart(g_fig, width="stretch", config={"displayModeBar": False})
         for c in core.gun_ozeti(piyasa, b30 if len(b30) else None):
             st.markdown(f"- {c}")
         donem = st.radio("Değişim dönemi", ["Gün", "Hafta", "Ay", "Yılbaşından"], horizontal=True,
@@ -263,7 +367,7 @@ ETIKET.update({k: k + ".IS" for k in GENIS})
 
 
 def grafik_ciz(g, katman, alt, destek, direnc, saatlik):
-    satir = 1 + ("RSI" in alt) + ("MACD" in alt) + ("Hacim" in alt)
+    satir = 1 + ("RSI" in alt) + ("MACD" in alt) + ("Hacim" in alt) + ("ADX" in alt)
     yuk = [0.6] + [0.4 / (satir - 1)] * (satir - 1) if satir > 1 else [1]
     fig = make_subplots(rows=satir, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=yuk)
     x = g.index.strftime("%d.%m %H:%M" if saatlik else "%d.%m.%y")
@@ -302,6 +406,11 @@ def grafik_ciz(g, katman, alt, destek, direnc, saatlik):
     if "Hacim" in alt and "Volume" in g:
         renk = ["#26a69a" if c >= o else "#ef5350" for c, o in zip(g["Close"], g["Open"])]
         fig.add_trace(go.Bar(x=x, y=g["Volume"], name="Hacim", marker_color=renk), row=r, col=1)
+        r += 1
+    if "ADX" in alt and "ADX" in g:
+        fig.add_trace(go.Scatter(x=x, y=g["ADX"], name="ADX (14)", line=dict(color="#fbbf24", width=1.5)), row=r, col=1)
+        fig.add_hline(y=25, line_dash="dash", line_color="#22c55e", row=r, col=1)
+        fig.add_hline(y=20, line_dash="dot", line_color="#94a3b8", row=r, col=1)
     fig.update_xaxes(type="category", nticks=6 if mobil else 12, rangeslider_visible=False)  # tatil boşluklarını gizler
     fig.update_layout(height=(420 if mobil else 560) + 110 * (satir - 1), template="plotly_dark",
                       legend=dict(orientation="h", yanchor="bottom", y=1.01, x=0), margin=dict(l=5, r=5, t=30, b=5),
@@ -339,6 +448,8 @@ with sek[1]:
         s = g.iloc[-1]
         puan, etiket = core.durum(s)
         oran, tahmini = core.hacim_orani(g, bist=sembol.endswith(".IS") and i == "1d")
+        adx_son = float(s["ADX"]) if "ADX" in s and pd.notna(s["ADX"]) else np.nan
+        adx_etk = "Güçlü trend" if pd.notna(adx_son) and adx_son >= 25 else ("Yatay" if pd.notna(adx_son) and adx_son < 20 else "Geçiş")
         ond = 4 if s["Close"] < 100 and not sembol.endswith(".IS") else 2
         st.markdown(f"### {core.kisa(sembol)}" + (" · $" if usd and tl_bazli else ""))
         izgara([
@@ -346,7 +457,8 @@ with sek[1]:
             ("Teknik durum", etiket, f"{puan}/6 kontrol olumlu"),
             ("RSI (14)", tr(s["RSI"], 0), None),
             ("Supertrend", "🟢 AL" if s["ST_Yon"] == 1 else "🔴 SAT", None),
-        ] + ([("Hacim", tr(oran, 2) + "x" + (" (tahmini)" if tahmini else ""), None)] if pd.notna(oran) else []))
+        ] + ([("ADX (14)", tr(adx_son, 0), adx_etk)] if pd.notna(adx_son) else [])
+          + ([("Hacim", tr(oran, 2) + "x" + (" (tahmini)" if tahmini else ""), None)] if pd.notna(oran) else []))
         destek, direnc, _ = core.destek_direnc(g)
         atr = float(s["ATR"]) if pd.notna(s["ATR"]) else 0.0
         st.info(f"**Destek:** {tr(destek, ond) if destek else '–'} · **Direnç:** {tr(direnc, ond) if direnc else 'yok (zirve bölgesi)'} · "
@@ -370,11 +482,104 @@ with sek[1]:
                                                       "Bollinger", "Destek/Direnç"],
                                         default=["EMA 21", "Supertrend", "Destek/Direnç"] if mobil else
                                         ["EMA 21", "EMA 50", "SMA 200", "Supertrend", "Destek/Direnç"])
-                alt = st.multiselect("Alt paneller", ["RSI", "MACD", "Hacim"], default=["RSI"] if mobil else ["RSI", "Hacim"])
+                alt = st.multiselect("Alt paneller", ["RSI", "MACD", "Hacim", "ADX"],
+                                     default=["RSI"] if mobil else ["RSI", "Hacim"])
             st.plotly_chart(grafik_ciz(g.tail(bar), katman, alt, destek, direnc, i == "1h"), width="stretch",
                             config={"displayModeBar": not mobil, "scrollZoom": True})
             st.caption("Teknik durum 6 basit kontrole dayanır (fiyat>21G, 21G>50G, fiyat>200G, Supertrend, RSI 45–75, MACD). "
-                       "Bilgi amaçlıdır, yatırım tavsiyesi değildir.")
+                       "ADX(14): <20 yatay, ≥25 güçlü trend. Bilgi amaçlıdır, yatırım tavsiyesi değildir.")
+
+        # ---- Risk / Ödül ve Lot Hesaplayıcı (day-trader-skill disiplininde)
+        rcfg = CFG.get("risk", {})
+        fiyat_son = float(s["Close"])
+        adim = 0.01 if ond <= 2 else 0.0001
+        birim = "$" if (usd and tl_bazli) or (not tl_bazli) else "TL"
+        v_stop = round(fiyat_son - 2 * atr, ond) if (atr > 0 and fiyat_son - 2 * atr > 0) else round(fiyat_son * 0.95, ond)
+        if v_stop >= fiyat_son:
+            v_stop = round(fiyat_son * 0.95, ond)
+        v_hedef = round(fiyat_son + 3 * atr, ond) if atr > 0 else round(fiyat_son * 1.10, ond)
+        if v_hedef <= fiyat_son:
+            v_hedef = round(fiyat_son * 1.10, ond)
+        anahtar = f"{sembol}_{'usd' if usd else 'tl'}_{i}"
+
+        with st.expander("📐 Risk / Ödül ve Lot Hesaplayıcı", expanded=not mobil):
+            r1 = st.columns(1 if mobil else 3)
+            sermaye = r1[0].number_input(f"Sermaye ({birim})", min_value=100.0,
+                                         value=float(rcfg.get("sermaye", 100000)), step=5000.0, key="rk_sermaye")
+            risk_yuzde = r1[1 % len(r1)].number_input("İşlem başı maks. risk (%)", min_value=0.1, max_value=10.0,
+                                                      value=float(rcfg.get("risk_yuzde", 1.0)), step=0.25, key="rk_risk")
+            max_poz = r1[2 % len(r1)].number_input("Tek hisse tavanı (%)", min_value=5.0, max_value=100.0,
+                                                   value=float(rcfg.get("max_pozisyon_yuzde", 25.0)), step=5.0, key="rk_tavan")
+
+            r2 = st.columns(1 if mobil else 3)
+            giris_f = r2[0].number_input(f"Giriş fiyatı ({birim})", min_value=adim,
+                                         value=round(fiyat_son, ond), step=adim, format=f"%.{ond}f", key=f"rk_giris_{anahtar}")
+            stop_f = r2[1 % len(r2)].number_input(f"Stop-loss · vars. 2×ATR ({birim})", min_value=adim,
+                                                  value=max(adim, v_stop), step=adim, format=f"%.{ond}f", key=f"rk_stop_{anahtar}")
+            hedef_f = r2[2 % len(r2)].number_input(f"Hedef · vars. 3×ATR ({birim})", min_value=adim,
+                                                   value=max(adim, v_hedef), step=adim, format=f"%.{ond}f", key=f"rk_hedef_{anahtar}")
+
+            r3 = st.columns(1 if mobil else 3)
+            nakit_tampon = r3[0].number_input("Nakit tamponu (%)", min_value=0.0, max_value=80.0,
+                                              value=float(rcfg.get("nakit_tampon_yuzde", 10.0)), step=5.0, key="rk_tampon")
+            min_rr = r3[1 % len(r3)].number_input("Min. Net R:R", min_value=0.5, max_value=5.0,
+                                                  value=float(rcfg.get("min_rr", 1.5)), step=0.25, key="rk_minrr")
+            kom_yuzde = r3[2 % len(r3)].number_input("Komisyon + kayma (%)", min_value=0.0, max_value=5.0,
+                                                     value=float(rcfg.get("komisyon_orani", 0.002)) * 100.0,
+                                                     step=0.05, format="%.2f", key="rk_kom",
+                                                     help="Alış + satış toplam komisyon ve kayma oranı (ör. %0,20)")
+
+            poz = core.pozisyon_hesapla(
+                giris=giris_f, stop=stop_f, hedef=hedef_f, sermaye=sermaye,
+                risk_yuzde=risk_yuzde, max_pozisyon_yuzde=max_poz,
+                nakit_tampon_yuzde=nakit_tampon, min_rr=min_rr,
+                komisyon_orani=kom_yuzde / 100.0,
+            )
+            izgara([
+                ("Önerilen lot", f"{poz['lot']} lot", f"Sınır: {poz['sinirlayan']}" if poz["sinirlayan"] else None),
+                ("Net R:R", f"1 : {tr(poz['net_rr'], 2)}", f"Brüt 1 : {tr(poz['brut_rr'], 2)}"),
+                ("Pozisyon tutarı", f"{tr(poz['pozisyon_tutari'], 0)} {birim}",
+                 f"%{tr(poz['pozisyon_tutari'] / sermaye * 100, 1)} sermaye" if sermaye else None),
+                ("Stopta net zarar", f"{tr(poz['maks_zarar_tl'], 0)} {birim}",
+                 f"-{tr(poz['maks_zarar_yuzde'], 2)}% sermaye" if poz["lot"] else None),
+                ("Hedefte net kâr", f"{tr(poz['hedef_kar_tl'], 0)} {birim}",
+                 f"+{tr(poz['hedef_kar_tl'] / sermaye * 100, 2)}% sermaye" if poz["lot"] and sermaye else None),
+            ])
+            cetvel_fig = rr_cetveli(poz, ond, birim)
+            if cetvel_fig is not None:
+                st.plotly_chart(cetvel_fig, width="stretch", config={"displayModeBar": False})
+            if poz["karar"] == "GEÇTİ":
+                st.success(f"**GEÇTİ** — Net R:R 1:{tr(poz['net_rr'], 2)} (komisyon/kayma %{tr(kom_yuzde, 2)} dahil), "
+                           f"stop mesafesi %{tr(poz['stop_mesafe_yuzde'], 2)}.")
+            elif poz["karar"] == "UYARI":
+                st.warning("**UYARI** — " + " · ".join(poz["uyarilar"]))
+            else:
+                st.error("**BLOK** — " + " · ".join(poz["bloklar"]))
+            if poz["limitler"]:
+                st.caption("Limit kırılımı → " + " · ".join(f"{l['ad']}: {l['lot']} lot" for l in poz["limitler"])
+                           + f" · Gidiş-dönüş komisyon+kayma (stopta): ~{tr(poz['komisyon_stop_tl'], 1)} {birim}")
+            st.caption(poz["not"])
+
+        # ---- Piyasa Rejimi & 5 Maddelik İşlem Öncesi Kontrol Listesi
+        with st.expander("✅ Piyasa Rejimi & İşlem Öncesi Kontrol Listesi", expanded=True):
+            rejim_kutusu(rejim)
+            maddeler = core.islem_kontrol_listesi(s, oran, rejim, pozisyon=poz, min_rr=min_rr)
+            onaylar = []
+            for m in maddeler:
+                ikon = m.get("ikon") or ("✅" if m["otomatik"] else "⚠️")
+                etiket_m = f"{ikon} {m['baslik']} — *{m['detay']}*"
+                onaylar.append(st.checkbox(etiket_m, value=m["otomatik"], key=f"kl_{sembol}_{m['kod']}"))
+            onay_say = sum(1 for v in onaylar if v)
+            oto_say = sum(1 for m in maddeler if m["otomatik"])
+            if onay_say == len(maddeler):
+                st.success(f"**Kontrol skoru: {onay_say}/{len(maddeler)}** (otomatik ön-kontrol: {oto_say}/5) — "
+                           "İşlem öncesi disiplin maddeleri tamamlandı.")
+            elif onay_say >= 3:
+                st.warning(f"**Kontrol skoru: {onay_say}/{len(maddeler)}** (otomatik ön-kontrol: {oto_say}/5) — "
+                           "Eksik maddeleri gözden geçirin veya pozisyon boyutunu düşürün.")
+            else:
+                st.error(f"**Kontrol skoru: {onay_say}/{len(maddeler)}** (otomatik ön-kontrol: {oto_say}/5) — "
+                         "Kurulum zayıf görünüyor; acele girişten kaçının.")
 
 # ================================================================ TARAYICI
 with sek[2]:
@@ -448,6 +653,40 @@ with sek[3]:
             izgara([(ad, yuzde(v, 1), None) for ad, v in get.items()])
             st.caption(f"{seri.index[0]:%d.%m.%Y} → {seri.index[-1]:%d.%m.%Y} · "
                        + ("dolar" if dolar else "TL") + " cinsinden toplam getiri. Temettü, faiz ve enflasyon dahil değildir.")
+
+            # ---- Zirveden Düşüş (Drawdown %) ve Risk / Performans Özeti
+            perf_map = {col: core.performans_ozeti(seri[col]) for col in seri.columns}
+            st.markdown("##### 📉 Zirveden Düşüş (Drawdown %)")
+            dd_fig = go.Figure()
+            for col in get.index:
+                dd = perf_map[col]["drawdown_seri"]
+                if len(dd):
+                    dd_fig.add_trace(go.Scatter(x=dd.index, y=dd, name=col, mode="lines", fill="tozeroy"))
+            dd_fig.add_hline(y=0, line_dash="dot", line_color="gray")
+            dd_fig.update_layout(height=280 if mobil else 340, template="plotly_dark",
+                                 margin=dict(l=5, r=5, t=24, b=5),
+                                 legend=dict(orientation="h", yanchor="bottom", y=1.01, x=0),
+                                 yaxis_title="Zirveden düşüş (%)")
+            st.plotly_chart(dd_fig, width="stretch", config={"displayModeBar": False})
+
+            perf_satir = []
+            for col in get.index:
+                pr = perf_map[col]
+                perf_satir.append({
+                    "Varlık": col,
+                    "Toplam Getiri %": pr["toplam_getiri"],
+                    "Max Drawdown %": pr["max_drawdown"],
+                    "Yıllık Volatilite %": pr["yillik_volatilite"],
+                    "Sharpe (basit)": pr["sharpe"],
+                })
+            st.markdown("##### 📊 Risk ve Performans Özeti")
+            st.dataframe(pd.DataFrame(perf_satir), width="stretch", hide_index=True, column_config={
+                "Toplam Getiri %": st.column_config.NumberColumn(format="%+.1f%%"),
+                "Max Drawdown %": st.column_config.NumberColumn(format="%.1f%%"),
+                "Yıllık Volatilite %": st.column_config.NumberColumn(format="%.1f%%"),
+                "Sharpe (basit)": st.column_config.NumberColumn(format="%.2f"),
+            })
+            st.caption("Sharpe (basit) risksiz faiz sıfır varsayılarak günlük getirilerden yıllıklandırılmıştır (252 iş günü).")
         else:
             st.warning("Bu seçim için yeterli veri yok.")
 
