@@ -78,19 +78,34 @@ def olaylar(cfg: dict, piyasa: list[dict], bist: pd.DataFrame | None, simdi: dat
             continue
         nt = f" — {k['not']}" if k.get("not") else ""
         if k.get("ust") is not None and f >= k["ust"]:
-            out.append({"anahtar": f"{k['sembol']}|ust|{k['ust']}", "grup": "Fiyat alarmı",
-                        "metin": f"🎯 {core.kisa(k['sembol'])} {tr(k['ust'])} üstüne çıktı (şu an {tr(f)}){nt}"})
+            out.append({
+                "anahtar": f"{k['sembol']}|ust|{k['ust']}", "grup": "Fiyat alarmı",
+                "metin": f"🎯 {core.kisa(k['sembol'])} {tr(k['ust'])} üstüne çıktı (şu an {tr(f)}){nt} "
+                         f"· (Bilgi amaçlıdır, emir değildir; kâr al, stop ve risk planını kontrol et.)",
+            })
         if k.get("alt") is not None and f <= k["alt"]:
-            out.append({"anahtar": f"{k['sembol']}|alt|{k['alt']}", "grup": "Fiyat alarmı",
-                        "metin": f"⚠️ {core.kisa(k['sembol'])} {tr(k['alt'])} altına indi (şu an {tr(f)}){nt}"})
+            out.append({
+                "anahtar": f"{k['sembol']}|alt|{k['alt']}", "grup": "Fiyat alarmı",
+                "metin": f"⚠️ {core.kisa(k['sembol'])} {tr(k['alt'])} altına indi (şu an {tr(f)}){nt} "
+                         f"· (Bilgi amaçlıdır, emir değildir; stop ve risk planını kontrol et.)",
+            })
     return out
 
 
-def mesaj_yaz(baslik: str, satirlar: list[dict], simdi: datetime) -> str:
+DEFANSIF_NOT = ("Piyasa rejimi Defansif / Zayıf — agresif yeni alım riskli; pozisyon boyutunu "
+                "küçültün, nakit tamponu ve stop disiplinini koruyun.")
+
+
+def mesaj_yaz(baslik: str, satirlar: list[dict], simdi: datetime, rejim: dict | None = None) -> str:
     m = [f"<b>{html.escape(baslik)}</b> · {simdi:%d.%m %H:%M}"]
+    if rejim:
+        m.append(f"<b>Piyasa Rejimi:</b> {html.escape(rejim['etiket'])} "
+                 f"({rejim['yukselen']}/{rejim['toplam']} yükselen, {rejim['guclu']} güçlü)")
     for grup in dict.fromkeys(s["grup"] for s in satirlar):
         m.append(f"\n<b>{html.escape(grup)}</b>")
         m += [html.escape(s["metin"]) for s in satirlar if s["grup"] == grup]
+    if rejim and rejim.get("kod") == "defansif":
+        m.append(f"\n<b>⚠️ Risk &amp; Nakit Disiplini:</b> {html.escape(DEFANSIF_NOT)}")
     return "\n".join(m)
 
 
@@ -105,8 +120,11 @@ def piyasa_satirlari(piyasa: list[dict], semboller=None) -> list[str]:
 def ozet_mesaji(cfg, piyasa, bist, simdi) -> str:
     m = [f"<b>📊 Kapanış özeti</b> · {simdi:%d.%m.%Y}", ""]
     bugun = bist is not None and len(bist) and _guncel(bist["_tarih"].max(), simdi)
+    rejim = core.piyasa_rejimi(bist, piyasa) if bugun else None
     if not bugun:
         m.append("Bugün BIST'te güncel işlem verisi yok (tatil olabilir).")
+    elif rejim:
+        m.append(f"<b>Piyasa Rejimi:</b> {html.escape(rejim['etiket'])} — {html.escape(rejim['ozet'])}")
     m += [html.escape(c) for c in core.gun_ozeti(piyasa, bist if bugun else None)]
     if bugun:
         sirali = bist.sort_values("Gün %", ascending=False)
@@ -122,6 +140,8 @@ def ozet_mesaji(cfg, piyasa, bist, simdi) -> str:
     m.append("\n<b>Diğer piyasalar</b>")
     m += [html.escape(x) for x in piyasa_satirlari(piyasa, {"EURUSD=X", "GC=F", "GRAMGUMUS", "ETH-USD", "BZ=F", "^GSPC", "XU100USD"})]
     m.append("\n<i>Bilgi amaçlıdır, yatırım tavsiyesi değildir.</i>")
+    if rejim and rejim.get("kod") == "defansif":
+        m.append(f"\n<b>⚠️ Risk &amp; Nakit Disiplini:</b> {html.escape(DEFANSIF_NOT)}")
     return "\n".join(m)
 
 
@@ -205,7 +225,9 @@ def main(argv=None) -> int:
         if not yeni:
             print("Yeni uyarı yok.")
             return 0
-        metin = mesaj_yaz("🔔 Piyasa uyarısı", yeni, simdi)
+        bugun_bist = bist is not None and len(bist) and _guncel(bist["_tarih"].max(), simdi)
+        rejim = core.piyasa_rejimi(bist if bugun_bist else None, piyasa)
+        metin = mesaj_yaz("🔔 Piyasa uyarısı", yeni, simdi, rejim=rejim)
         durum["gonderilen"] += [o["anahtar"] for o in yeni]
     elif a.mod == "sabah":
         piyasa, _, _ = veri_topla(cfg, False)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import math
 import re
 from datetime import datetime
 from pathlib import Path
@@ -208,6 +209,35 @@ def supertrend(high, low, close, period: int = 10, carpan: float = 3.0):
     return cizgi, yon
 
 
+def adx_hesapla(df: pd.DataFrame, n: int = 14) -> pd.Series:
+    """Saf pandas/numpy ile Wilder ADX(n) hesabı (<20 yatay, ≥25 güçlü trend)."""
+    if df is None or len(df) == 0 or not {"High", "Low", "Close"}.issubset(df.columns):
+        return pd.Series(dtype=float)
+    h = df["High"].to_numpy(dtype=float)
+    l = df["Low"].to_numpy(dtype=float)
+    c = df["Close"].to_numpy(dtype=float)
+    if len(c) < n + 1:
+        return pd.Series(np.full(len(c), np.nan), index=df.index, name="ADX")
+
+    up = np.diff(h, prepend=np.nan)
+    down = -np.diff(l, prepend=np.nan)
+    plus_dm = np.where((up > down) & (up > 0), up, 0.0)
+    minus_dm = np.where((down > up) & (down > 0), down, 0.0)
+    plus_dm[0] = np.nan
+    minus_dm[0] = np.nan
+
+    atr = atr_wilder(h, l, c, n)
+    p_rma = rma(plus_dm, n)
+    m_rma = rma(minus_dm, n)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        plus_di = np.where(atr > 0, 100.0 * p_rma / atr, np.nan)
+        minus_di = np.where(atr > 0, 100.0 * m_rma / atr, np.nan)
+        toplam_di = plus_di + minus_di
+        dx = np.where(toplam_di > 0, 100.0 * np.abs(plus_di - minus_di) / toplam_di, 0.0)
+    dx[np.isnan(plus_di) | np.isnan(minus_di)] = np.nan
+    return pd.Series(rma(dx, n), index=df.index, name="ADX")
+
+
 def gostergeler(df: pd.DataFrame) -> pd.DataFrame:
     g = df.copy()
     c = g["Close"]
@@ -224,6 +254,7 @@ def gostergeler(df: pd.DataFrame) -> pd.DataFrame:
     g["MACD_Hist"] = g["MACD"] - g["MACD_Sinyal"]
     g["ATR"] = atr_wilder(g["High"], g["Low"], c, 14)
     g["ST"], g["ST_Yon"] = supertrend(g["High"], g["Low"], c)
+    g["ADX"] = adx_hesapla(g, 14)
     if "Volume" in g:
         ort = g["Volume"].rolling(20).mean().shift(1)  # bugünü ortalamaya katma
         g["Hacim_Oran"] = (g["Volume"] / ort).replace([np.inf, -np.inf], np.nan)
@@ -420,6 +451,251 @@ def gun_ozeti(piyasa: list[dict], bist: pd.DataFrame) -> list[str]:
     if parcalar:
         c.append(" · ".join(parcalar) + ".")
     return c
+
+
+# ------------------------------------------------------------------ risk, piyasa rejimi ve kontrol listesi
+def pozisyon_hesapla(
+    giris: float,
+    stop: float,
+    hedef: float,
+    sermaye: float,
+    risk_yuzde: float = 1.0,
+    max_pozisyon_yuzde: float = 25.0,
+    nakit_tampon_yuzde: float = 10.0,
+    min_rr: float = 1.5,
+    komisyon_orani: float = 0.002,
+) -> dict:
+    """Çoklu limitli (risk, pozisyon tavanı, nakit tamponu) tam lot ve net R:R hesabı.
+
+    komisyon_orani: toplam gidiş-dönüş komisyon + kayma oranı (ör. 0.002 = %0,2).
+    """
+    not_stop = ("Stop bir plandır, garanti değildir; sert piyasa hareketi veya boşluklu "
+                "açılışta stop seviyesinin altında gerçekleşebilir.")
+
+    def _blok(neden: str) -> dict:
+        return {
+            "karar": "BLOK", "lot": 0, "sinirlayan": None, "limitler": [],
+            "giris": giris, "stop": stop, "hedef": hedef, "sermaye": sermaye,
+            "komisyon_orani": komisyon_orani, "brut_risk_lot": 0.0, "net_risk_lot": 0.0,
+            "brut_odul_lot": 0.0, "net_odul_lot": 0.0, "brut_rr": 0.0, "net_rr": 0.0,
+            "stop_mesafe_yuzde": 0.0, "pozisyon_tutari": 0.0, "giris_maliyeti": 0.0,
+            "maks_risk_tl": 0.0, "maks_zarar_tl": 0.0, "maks_zarar_yuzde": 0.0,
+            "hedef_kar_tl": 0.0, "komisyon_stop_tl": 0.0, "komisyon_hedef_tl": 0.0,
+            "bloklar": [neden], "uyarilar": [], "not": not_stop,
+        }
+
+    if giris is None or giris <= 0 or sermaye is None or sermaye <= 0:
+        return _blok("Giriş fiyatı ve sermaye pozitif olmalıdır.")
+    if stop is None or stop <= 0 or stop >= giris:
+        return _blok("Stop-loss seviyesi giriş fiyatının altında olmalıdır.")
+    if hedef is None or hedef <= giris:
+        return _blok("Hedef fiyat giriş fiyatının üzerinde olmalıdır.")
+    if risk_yuzde <= 0 or max_pozisyon_yuzde <= 0 or not (0 <= nakit_tampon_yuzde < 100):
+        return _blok("Risk, pozisyon tavanı ve nakit tamponu yüzdeleri geçerli aralıkta olmalıdır.")
+    if komisyon_orani < 0 or komisyon_orani >= 0.2:
+        return _blok("Komisyon/kayma oranı geçerli aralıkta olmalıdır (0 ile %20 arası).")
+
+    k = komisyon_orani / 2.0  # alış ve satış tarafına eşit dağıtılan gidiş-dönüş maliyet
+    brut_risk = float(giris - stop)
+    brut_odul = float(hedef - giris)
+    brut_rr = brut_odul / brut_risk
+    stop_mesafe_yuzde = (brut_risk / giris) * 100.0
+
+    net_giris = float(giris * (1.0 + k))
+    net_stop = float(stop * (1.0 - k))
+    net_hedef = float(hedef * (1.0 - k))
+    net_risk = net_giris - net_stop
+    net_odul = net_hedef - net_giris
+    net_rr = (net_odul / net_risk) if net_risk > 0 else 0.0
+
+    maks_risk_tl = float(sermaye * (risk_yuzde / 100.0))
+    pozisyon_tavan_tl = float(sermaye * (max_pozisyon_yuzde / 100.0))
+    kullanilabilir_nakit = float(sermaye * (1.0 - nakit_tampon_yuzde / 100.0))
+
+    lot_risk = max(0, int(math.floor(maks_risk_tl / net_risk + 1e-9))) if net_risk > 0 else 0
+    lot_tavan = max(0, int(math.floor(pozisyon_tavan_tl / net_giris + 1e-9)))
+    lot_nakit = max(0, int(math.floor(kullanilabilir_nakit / net_giris + 1e-9)))
+
+    limitler = [
+        {"ad": "Maks. risk", "lot": lot_risk, "tutar": maks_risk_tl},
+        {"ad": "Pozisyon tavanı", "lot": lot_tavan, "tutar": pozisyon_tavan_tl},
+        {"ad": "Kullanılabilir nakit", "lot": lot_nakit, "tutar": kullanilabilir_nakit},
+    ]
+    lot = min(l["lot"] for l in limitler)
+    sinirlayan = next(l["ad"] for l in limitler if l["lot"] == lot)
+
+    pozisyon_tutari = float(lot * giris)
+    giris_maliyeti = float(lot * net_giris)
+    maks_zarar_tl = float(lot * net_risk)
+    maks_zarar_yuzde = (maks_zarar_tl / sermaye) * 100.0
+    hedef_kar_tl = float(lot * net_odul)
+    komisyon_stop_tl = float(lot * (giris + stop) * k)
+    komisyon_hedef_tl = float(lot * (giris + hedef) * k)
+
+    bloklar, uyarilar = [], []
+    if stop_mesafe_yuzde < 0.2:
+        bloklar.append("Stop mesafesi çok dar (<%0,2); normal fiyat gürültüsüyle erken tetiklenebilir.")
+    if net_odul <= 0:
+        bloklar.append("Hedef mesafesi komisyon ve kayma maliyetini karşılamıyor.")
+    if lot <= 0:
+        if sinirlayan == "Maks. risk":
+            bloklar.append("1 lotun net riski işlem başı izin verilen maksimum riski aşıyor (önerilen lot: 0).")
+        else:
+            bloklar.append(f"1 lot tutarı '{sinirlayan}' sınırını aşıyor (önerilen lot: 0).")
+    if net_rr < min_rr:
+        uyarilar.append(f"Net R:R ({tr(net_rr, 2)}) minimum eşik ({tr(min_rr, 2)}) altında.")
+
+    karar = "BLOK" if bloklar else ("UYARI" if uyarilar else "GEÇTİ")
+    return {
+        "karar": karar, "lot": lot, "sinirlayan": sinirlayan, "limitler": limitler,
+        "giris": float(giris), "stop": float(stop), "hedef": float(hedef), "sermaye": float(sermaye),
+        "komisyon_orani": float(komisyon_orani),
+        "brut_risk_lot": brut_risk, "net_risk_lot": net_risk,
+        "brut_odul_lot": brut_odul, "net_odul_lot": net_odul,
+        "brut_rr": brut_rr, "net_rr": net_rr, "stop_mesafe_yuzde": stop_mesafe_yuzde,
+        "pozisyon_tutari": pozisyon_tutari, "giris_maliyeti": giris_maliyeti,
+        "maks_risk_tl": maks_risk_tl, "maks_zarar_tl": maks_zarar_tl,
+        "maks_zarar_yuzde": maks_zarar_yuzde, "hedef_kar_tl": hedef_kar_tl,
+        "komisyon_stop_tl": komisyon_stop_tl, "komisyon_hedef_tl": komisyon_hedef_tl,
+        "bloklar": bloklar, "uyarilar": uyarilar, "not": not_stop,
+    }
+
+
+def piyasa_rejimi(bist: pd.DataFrame | None, piyasa: list[dict] | None = None) -> dict | None:
+    """BIST 30 piyasa genişliği ve teknik güce göre 3 kademeli Piyasa Rejimi."""
+    if bist is None or len(bist) == 0:
+        return None
+    toplam = int(len(bist))
+    yukselen = int((bist["Gün %"] > 0).sum())
+    dusen = int((bist["Gün %"] < 0).sum())
+    yatay = max(0, toplam - yukselen - dusen)
+    guclu = int((bist["_puan"] >= 5).sum()) if "_puan" in bist else 0
+    st_al = int((bist["_st"] == 1).sum()) if "_st" in bist else 0
+
+    xu100_gun = None
+    if piyasa:
+        xu = next((r for r in piyasa if r and r.get("sembol") == "XU100.IS"), None)
+        if xu is not None and pd.notna(xu.get("gun")):
+            xu100_gun = float(xu["gun"])
+
+    yukselen_oran = yukselen / toplam
+    dusen_oran = dusen / toplam
+    guclu_oran = guclu / toplam
+
+    ozet = (f"BIST 30 genişliği: {yukselen}/{toplam} yükselen, {dusen} düşen; "
+            f"{guclu}/{toplam} teknik güçlü.")
+
+    if dusen_oran >= 0.60 or guclu_oran <= 0.25 or (xu100_gun is not None and xu100_gun <= -1.5):
+        kod, ad, etiket = "defansif", "Defansif / Zayıf", "🔴 Defansif / Zayıf"
+        uyari = ("⚠️ Piyasa genişliği zayıf, agresif alım riskli; pozisyon boyutunu küçültüp "
+                 "nakit ve stop disiplinini koruyun.")
+    elif yukselen_oran >= 0.60 and guclu_oran >= 0.45 and (xu100_gun is None or xu100_gun > -0.3):
+        kod, ad, etiket = "guclu", "Risk-On / Güçlü", "🟢 Risk-On / Güçlü"
+        uyari = "Piyasa genişliği destekleyici; kırılımlarda stop-loss ve işlem başı risk sınırına sadık kalın."
+    else:
+        kod, ad, etiket = "secici", "Seçici / Yatay", "🟡 Seçici / Yatay"
+        uyari = "Piyasa seçici; yalnızca hacim teyitli ve net R:R sunan kurulumlara odaklanın."
+
+    return {
+        "kod": kod, "ad": ad, "etiket": etiket, "ozet": ozet, "uyari": uyari,
+        "toplam": toplam, "yukselen": yukselen, "dusen": dusen, "yatay": yatay,
+        "guclu": guclu, "st_al": st_al, "xu100_gun": xu100_gun,
+    }
+
+
+def islem_kontrol_listesi(
+    s,
+    hacim_x=None,
+    rejim: dict | None = None,
+    pozisyon: dict | None = None,
+    min_hacim: float = 1.5,
+    min_rr: float = 1.5,
+    max_rsi: float = 75.0,
+) -> list[dict]:
+    """day-trader-skill disiplininde 5 maddelik işlem öncesi kontrol listesi (✅/⚠️/❌)."""
+    fiyat = float(s["Close"]) if pd.notna(s.get("Close")) else np.nan
+    ema21 = float(s["EMA_21"]) if pd.notna(s.get("EMA_21")) else np.nan
+    st_yon = int(s["ST_Yon"]) if pd.notna(s.get("ST_Yon")) else 0
+    rsi = float(s["RSI"]) if pd.notna(s.get("RSI")) else np.nan
+
+    fiyat_ema_ust = bool(pd.notna(fiyat) and pd.notna(ema21) and fiyat > ema21)
+    trend_ok = bool(fiyat_ema_ust and st_yon == 1)
+    trend_ikon = "✅" if trend_ok else ("⚠️" if (fiyat_ema_ust or st_yon == 1) else "❌")
+    trend_detay = ("Fiyat > EMA 21 ve Supertrend AL" if trend_ok
+                   else f"Fiyat {'>' if fiyat_ema_ust else '≤'} EMA 21 · "
+                        f"Supertrend {'AL' if st_yon == 1 else 'SAT'}")
+
+    hacim_var = hacim_x is not None and pd.notna(hacim_x)
+    hacim_ok = bool(hacim_var and float(hacim_x) >= min_hacim)
+    hacim_ikon = "✅" if hacim_ok else ("❌" if (hacim_var and float(hacim_x) < 1.0) else "⚠️")
+    hacim_detay = (f"Hacim {tr(float(hacim_x), 2)}x (eşik ≥ {tr(min_hacim, 1)}x)" if hacim_var
+                   else "Hacim oranı hesaplanamadı")
+
+    rejim_kod = rejim.get("kod") if rejim else None
+    rejim_ok = bool(rejim_kod in ("guclu", "secici"))
+    rejim_ikon = "✅" if rejim_kod == "guclu" else ("❌" if rejim_kod == "defansif" else "⚠️")
+    rejim_detay = (f"{rejim['etiket']} ({rejim['yukselen']}/{rejim['toplam']} yükselen, "
+                   f"{rejim['guclu']} güçlü)" if rejim else "BIST 30 genişlik verisi yok")
+
+    rsi_ok = bool(pd.notna(rsi) and rsi <= max_rsi)
+    if pd.isna(rsi):
+        rsi_ikon, rsi_detay = "⚠️", "RSI verisi yok"
+    elif rsi > max_rsi:
+        rsi_ikon, rsi_detay = "❌", f"RSI {tr(rsi, 0)} > {tr(max_rsi, 0)} (aşırı alım — kovalamaktan kaçının)"
+    else:
+        rsi_ikon, rsi_detay = "✅", f"RSI {tr(rsi, 0)} (aşırı alım eşiği ≤ {tr(max_rsi, 0)})"
+
+    if pozisyon is None:
+        risk_ok, risk_ikon, risk_detay = False, "⚠️", "Stop-loss ve hedef henüz hesaplanmadı"
+    elif pozisyon["karar"] == "BLOK":
+        risk_ok, risk_ikon = False, "❌"
+        risk_detay = pozisyon["bloklar"][0] if pozisyon["bloklar"] else "Risk kontrolü bloklandı"
+    else:
+        risk_ok = bool(pozisyon["lot"] > 0 and pozisyon["net_rr"] >= min_rr)
+        risk_ikon = "✅" if risk_ok else "⚠️"
+        risk_detay = (f"Net R:R {tr(pozisyon['net_rr'], 2)} (min {tr(min_rr, 1)}) · "
+                      f"{pozisyon['lot']} lot · maks. zarar {tr(pozisyon['maks_zarar_tl'], 0)} TL")
+
+    return [
+        {"kod": "trend", "baslik": "Trend yönüyle uyumlu mu? (Fiyat > EMA 21 & Supertrend AL)",
+         "otomatik": trend_ok, "ikon": trend_ikon, "detay": trend_detay},
+        {"kod": "hacim", "baslik": f"Hacim teyidi var mı? (Hacim ≥ {tr(min_hacim, 1)}x ortalama)",
+         "otomatik": hacim_ok, "ikon": hacim_ikon, "detay": hacim_detay},
+        {"kod": "rejim", "baslik": "BIST 30 piyasa rejimi destekliyor mu?",
+         "otomatik": rejim_ok, "ikon": rejim_ikon, "detay": rejim_detay},
+        {"kod": "rsi", "baslik": f"Aşırı alım / duygu filtresi temiz mi? (RSI ≤ {tr(max_rsi, 0)})",
+         "otomatik": rsi_ok, "ikon": rsi_ikon, "detay": rsi_detay},
+        {"kod": "risk", "baslik": f"Stop-loss net ve Net R:R ≥ {tr(min_rr, 1)} sağlanıyor mu?",
+         "otomatik": risk_ok, "ikon": risk_ikon, "detay": risk_detay},
+    ]
+
+
+def performans_ozeti(seri: pd.Series, yillik_gun: int = 252) -> dict:
+    """quantstats mantığında basit Max Drawdown (%), Yıllık Volatilite (%) ve Sharpe."""
+    if seri is None:
+        s = pd.Series(dtype=float)
+    else:
+        s = pd.Series(seri, dtype=float).dropna()
+    if len(s) < 2 or (s <= 0).any():
+        return {
+            "toplam_getiri": np.nan, "max_drawdown": np.nan,
+            "yillik_volatilite": np.nan, "sharpe": np.nan,
+            "drawdown_seri": pd.Series(dtype=float),
+        }
+    toplam_getiri = float((s.iloc[-1] / s.iloc[0] - 1.0) * 100.0)
+    dd_seri = (s / s.cummax() - 1.0) * 100.0
+    max_dd = float(dd_seri.min())
+    gunluk = s.pct_change().dropna()
+    if len(gunluk) >= 2:
+        std = float(gunluk.std(ddof=1))
+        vol = float(std * np.sqrt(yillik_gun) * 100.0)
+        sharpe = float((gunluk.mean() / std) * np.sqrt(yillik_gun)) if std > 0 else np.nan
+    else:
+        vol, sharpe = np.nan, np.nan
+    return {
+        "toplam_getiri": toplam_getiri, "max_drawdown": max_dd,
+        "yillik_volatilite": vol, "sharpe": sharpe, "drawdown_seri": dd_seri,
+    }
 
 
 # ------------------------------------------------------------------ AKD çözümleyici

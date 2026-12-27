@@ -37,6 +37,14 @@
     "hacim_carpani": 2.0,
     "en_az_onem": 2
   },
+  "risk": {
+    "sermaye": 100000,
+    "risk_yuzde": 1.0,
+    "max_pozisyon_yuzde": 25.0,
+    "nakit_tampon_yuzde": 10.0,
+    "min_rr": 1.5,
+    "komisyon_orani": 0.002
+  },
   "fiyat_alarmlari": [],
   "haber_kaynaklari": [
     {"ad": "Bloomberg HT", "url": "https://www.bloomberght.com/rss"},
